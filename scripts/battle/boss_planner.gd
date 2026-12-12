@@ -44,6 +44,11 @@ class Goal:
 		g.target = goal_target
 		return g
 
+	## Stable identifier the LLM guide answers with: "kill_<unit>", "burn_all",
+	## "fortify", "recover".
+	func id() -> String:
+		return "%s_%d" % [kind, target] if target >= 0 else kind
+
 
 ## Outcome of planning for one goal (or, from [method decide], of the whole
 ## decision with the per-goal outcomes in [member candidates]).
@@ -59,7 +64,7 @@ class PlanResult:
 	var time_ms: float = 0.0
 	var heuristic: String = ""
 	## decide() only: one entry per goal tried
-	## {goal, found, length, score, expanded, generated, note, steps}
+	## {goal, found, length, score, expanded, generated, note, steps, end_state}
 	## (steps are copied, not the PlanResult, so the chosen result never
 	## references itself through this list)
 	var candidates: Array[Dictionary] = []
@@ -280,7 +285,8 @@ func decide(state: PlanModel.PlanState) -> PlanResult:
 		if r.found:
 			r.score = score_plan(state, r)
 		candidates.append({"goal": goal, "found": r.found, "length": r.length(), "score": r.score,
-			"expanded": r.expanded, "generated": r.generated, "note": r.note, "steps": r.steps.duplicate()})
+			"expanded": r.expanded, "generated": r.generated, "note": r.note, "steps": r.steps.duplicate(),
+			"end_state": r.end_state})
 		if r.found and (best == null or r.score > best.score):
 			best = r
 	if best == null:
@@ -293,6 +299,36 @@ func decide(state: PlanModel.PlanState) -> PlanResult:
 	best.total_generated = total_generated
 	best.total_time_ms = (Time.get_ticks_usec() - start) / 1000.0
 	return best
+
+
+## The plan of another candidate goal of [param result] (a [method decide]
+## outcome), used when the LLM guide prefers a different goal than the
+## utility. Returns [param result] itself when [param goal_id] is already the
+## chosen goal or names no candidate with a plan, so the guide can only pick
+## among plans the search has verified.
+func choose(result: PlanResult, goal_id: String) -> PlanResult:
+	if result.found and result.goal.id() == goal_id:
+		return result
+	for c in result.candidates:
+		var goal: Goal = c["goal"]
+		if not c["found"] or goal.id() != goal_id:
+			continue
+		var r := PlanResult.new()
+		r.goal = goal
+		r.found = true
+		r.steps.assign(c["steps"])
+		r.end_state = c["end_state"]
+		r.score = c["score"]
+		r.expanded = c["expanded"]
+		r.generated = c["generated"]
+		r.heuristic = result.heuristic
+		r.candidates = result.candidates
+		r.goals_tried = result.goals_tried
+		r.total_expanded = result.total_expanded
+		r.total_generated = result.total_generated
+		r.total_time_ms = result.total_time_ms
+		return r
+	return result
 
 
 ## Utility of a plan (see [member scoring]).

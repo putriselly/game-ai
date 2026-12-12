@@ -35,6 +35,14 @@ var ai_config: Dictionary = {
 	"plan_heuristic": BossPlanner.Heuristic.DAMAGE,
 	"plan_scoring": BossPlanner.Scoring.GAIN_RATE,
 	"max_plan_length": 4,
+	# Decision-model guide for the boss planner (see LlmGuide / BossSelfModel):
+	# gemini (free tier) when GEMINI_API_KEY is set, else jev when
+	# TYPESAFE_API_KEY is set, else off. guide_model "" = the backend's default.
+	"boss_guide": LlmGuide.default_backend(),
+	"guide_model": "",
+	"guide_min_confidence": 0.3,
+	"guide_monitor": true,
+	"boss_self_check": true,
 }
 
 var saved_player_position: Vector2 = Vector2.ZERO

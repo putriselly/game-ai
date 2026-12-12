@@ -383,6 +383,17 @@ static func apply(state: PlanState, action: PlanAction) -> PlanState:
 	return s
 
 
+## Successor state when the actor cannot act (stunned): only the two turn
+## boundaries pass. Used by [BossSelfModel] to predict the next boss turn.
+static func apply_pass(state: PlanState) -> PlanState:
+	var s := state.clone()
+	s.actor_stunned = false
+	var side := s.side_of(s.actor)
+	_begin_turn(s, BattleSim.other(side))
+	_begin_turn(s, side)
+	return s
+
+
 static func _begin_turn(s: PlanState, side: int) -> void:
 	for i in s.alive_units(side):
 		if s.burn.get(i, 0) > 0:

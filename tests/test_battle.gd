@@ -12,6 +12,8 @@ func _ready() -> void:
 
 
 func _run() -> void:
+	# Never reach the network from the tests, even with an API key in the environment.
+	Game.ai_config["boss_guide"] = LlmGuide.Backend.OFF
 	await _test_pathfinder()
 	await _test_state_machine()
 	_test_sim_rules()
@@ -23,6 +25,8 @@ func _run() -> void:
 	_test_search()
 	await _test_full_battle()
 	await _test_boss_battle()
+	await _test_guide_async()
+	await _test_boss_battle_guided()
 	print("\n%s" % ("ALL TESTS PASSED" if failures == 0 else "%d FAILURE(S)" % failures))
 	get_tree().quit(0 if failures == 0 else 1)
 
@@ -531,8 +535,192 @@ func _test_boss_battle() -> void:
 	for d in brain.history:
 		sources[d.source] = true
 	check(sources.has("plan"), "plan steps were played (sources: %s)" % str(sources.keys()))
-	check(not battle.overlay._plan_info.is_empty(), "overlay shows the planning panel")
+	check(not battle.overlay._plan_info.is_empty() and battle.overlay._text.text.contains("PLANNING"),
+		"overlay renders the planning panel")
 	print("      winner: %s, %s" % ["player" if battle.victory else "npc/draw", brain.stats_summary()])
+	battle.queue_free()
+	await get_tree().process_frame
+
+
+## Decision-model guide over the asynchronous path, with the API faked.
+var _fake_requests: Array = []
+var _fake_reply := ""
+var _fake_code := 200
+var _fake_rethink := 0.1
+var _fake_rate_limits := 0   # answer 429 this many times first
+
+
+func _fake_api(body: String, headers: PackedStringArray) -> Dictionary:
+	await get_tree().process_frame  # really asynchronous, like the HTTP call
+	var request: Dictionary = JSON.parse_string(body)
+	_fake_requests.append({"request": request, "headers": headers})
+	if _fake_rate_limits > 0:
+		_fake_rate_limits -= 1
+		return {"code": 429, "body": JSON.stringify({"error": {"code": 429, "message": "Resource has been exhausted"}}), "retry_after": 0.0}
+	if request["questions"].has("rethink"):
+		return {"code": 200, "body": JSON.stringify({"usage": {"total_input_tokens": 500},
+			"answers": {"rethink": {"type": "noul", "noul": _fake_rethink}, "danger": {"type": "noul", "noul": 0.35}}})}
+	if _fake_reply == "lowest":
+		# Jev-shaped answer: stance attack, 80 % on the planner's lowest-ranked attacking goal.
+		# (Option keys arrive sorted; the state's candidates keep the planner's ranking.)
+		var ids: Array = request["questions"]["goal"]["criteria"].keys()
+		var lowest := ""
+		for c in request["state"]["candidates"]:
+			if not LlmGuide.DEFENSIVE_KINDS.has(c["kind"]):
+				lowest = c["id"]
+		var probs := {}
+		for id in ids:
+			probs[id] = 0.2 / (ids.size() - 1)
+		probs[lowest] = 0.8
+		return {"code": 200, "body": JSON.stringify({"model": "jev-1.14.0", "usage": {"input_tokens": 900, "output_tokens": 9},
+			"answers": {"goal": {"type": "choice", "choice": lowest, "confidence": 0.8, "probabilities": probs},
+				"danger": {"type": "noul", "noul": 0.15}, "defend": {"type": "noul", "noul": 0.2}}})}
+	return {"code": _fake_code, "body": _fake_reply}
+
+
+func _guided_brain(guide: LlmGuide) -> BossBrain:
+	var brain := BossBrain.new()
+	brain.self_check = true
+	brain.fallback = MinimaxAI.new()
+	brain.fallback.side = BattleSim.NPC
+	brain.fallback.depth = 2
+	brain.fallback.eval_name = "tactical"
+	brain.guide = guide
+	return brain
+
+
+func _jev_guide() -> LlmGuide:
+	var guide := LlmGuide.new()
+	guide.backend = LlmGuide.Backend.JEV
+	guide.api_key = "test-key"
+	guide.http_parent = self
+	guide.timeout_s = 5.0
+	guide.retry_base_s = 0.01
+	return guide
+
+
+func _test_guide_async() -> void:
+	print("[Decision-model guide: asynchronous consultation]")
+	var sim := _boss_sim()
+	sim.side_to_move = BattleSim.NPC
+	sim.full_targeting = true
+	_u(sim, "monk").hp = 22
+	var guide := _jev_guide()
+	guide.transport = _fake_api
+	_fake_requests.clear()
+	_fake_reply = "lowest"
+	var brain := _guided_brain(guide)
+	var d: BossBrain.Decision = await brain.decide_async(sim)
+	var chosen := "?"
+	if _fake_requests.size() == 1:
+		for c in _fake_requests[0]["request"]["state"]["candidates"]:
+			if not LlmGuide.DEFENSIVE_KINDS.has(c["kind"]):
+				chosen = c["id"]
+	check(_fake_requests.size() == 1 and d.advice != null and d.advice.ok and d.plan.goal.id() == chosen and d.advice.stance == "attack",
+		"the guide's goal (the planner's lowest-ranked attacking goal) is adopted (%s)" % d.describe(sim))
+	check(d.guide_overrode() and brain.guide_overrides == 1 and d.describe(sim).contains("guide: overrode"), "the override is counted and shown")
+	check(d.action != null and PlanModel.holds_in_sim(sim, PlanModel.PlanAction.make(d.action.unit, d.action.skill, d.action.targets)),
+		"the first step of the guided plan is applicable")
+	check(is_equal_approx(brain.self_model.assessment.get("danger", -1.0), 0.15) and guide.input_tokens == 900, "the self-assessment is kept and token usage counted")
+	var headers: PackedStringArray = _fake_requests[0]["headers"] if not _fake_requests.is_empty() else PackedStringArray()
+	check(headers.has("Authorization: Bearer test-key") and _fake_requests[0]["request"]["state"].has("candidates"),
+		"the request carries the bearer key and the situation report as state")
+	if not d.remaining.is_empty():
+		sim.apply(d.action, 1)
+		sim.apply(BattleAction.pass_action())
+		var d2: BossBrain.Decision = await brain.decide_async(sim)
+		check(not d2.replanned and d2.advice == null and _fake_requests.size() == 1, "the next turn continues the guided plan without a new consultation")
+
+	# A failing API: the planner's own pick is kept.
+	_fake_requests.clear()
+	_fake_reply = JSON.stringify({"detail": "overloaded"})
+	_fake_code = 529
+	var failing := _guided_brain(_jev_guide())
+	failing.guide.transport = _fake_api
+	var fsim := _boss_sim()
+	fsim.side_to_move = BattleSim.NPC
+	_u(fsim, "monk").hp = 22
+	var fd: BossBrain.Decision = await failing.decide_async(fsim)
+	check(fd.advice != null and not fd.advice.ok and fd.advice.error == "HTTP 529: overloaded" and fd.plan.goal.name == fd.planner_goal
+		and fd.source == "plan" and failing.guide_failures == 1, "API error: the boss follows the planner's own pick (%s)" % fd.describe(fsim))
+	_fake_code = 200
+
+	# The real HTTPRequest path against a closed local port fails fast.
+	var offline := _jev_guide()
+	offline.endpoint = "http://127.0.0.1:9/v1/systemone"
+	var obrain := _guided_brain(offline)
+	var od: BossBrain.Decision = await obrain.decide_async(fsim)
+	check(od.advice != null and not od.advice.ok and (od.advice.error.begins_with("network failure") or od.advice.error.begins_with("timed out"))
+		and od.action != null and not od.action.is_pass(), "no connection: the HTTP call fails and the boss still acts (%s)" % (od.advice.error if od.advice else "-"))
+
+	# Free-tier rate limit: back off and retry, then give up after max_retries.
+	_fake_requests.clear()
+	_fake_reply = "lowest"
+	_fake_rate_limits = 1
+	var limited := _guided_brain(_jev_guide())
+	limited.guide.transport = _fake_api
+	var ld: BossBrain.Decision = await limited.decide_async(fsim)
+	check(ld.advice != null and ld.advice.ok and limited.guide.retries == 1 and _fake_requests.size() == 2,
+		"a 429 is retried after a pause and the second answer is used")
+	_fake_requests.clear()
+	_fake_rate_limits = 5
+	var exhausted := _guided_brain(_jev_guide())
+	exhausted.guide.transport = _fake_api
+	var xd: BossBrain.Decision = await exhausted.decide_async(fsim)
+	check(xd.advice != null and not xd.advice.ok and xd.advice.error.begins_with("HTTP 429") and _fake_requests.size() == 3 and xd.source == "plan",
+		"persistent 429: %d tries, then the planner's pick (%s)" % [_fake_requests.size(), xd.advice.error if xd.advice else "-"])
+	_fake_rate_limits = 0
+
+	# Per-turn monitoring over the network: keep, then rethink.
+	_fake_requests.clear()
+	_fake_reply = "lowest"
+	var watched := _guided_brain(_jev_guide())
+	watched.monitor = true
+	watched.guide.transport = _fake_api
+	var msim := _boss_sim()
+	msim.side_to_move = BattleSim.NPC
+	msim.full_targeting = true
+	var m1: BossBrain.Decision = await watched.decide_async(msim)
+	if m1.remaining.size() >= 2:
+		msim.apply(m1.action, 1)
+		msim.apply(BattleAction.pass_action())
+		_fake_rethink = 0.1
+		var m2: BossBrain.Decision = await watched.decide_async(msim)
+		check(m2.monitor != null and m2.monitor.ok and not m2.replanned and m2.describe(msim).contains("self-check: keep")
+			and is_equal_approx(watched.self_model.assessment.get("danger", -1.0), 0.35), "monitor says keep: the plan continues (%s)" % m2.describe(msim))
+		msim.apply(m2.action, 1)
+		msim.apply(BattleAction.pass_action())
+		_fake_rethink = 0.85
+		var m3: BossBrain.Decision = await watched.decide_async(msim)
+		check(m3.replanned and m3.reason == "self-check: guide doubts the plan (rethink 85%)" and watched.monitor_rethinks == 1 and m3.advice != null,
+			"monitor says rethink: the boss replans and asks for a new goal (%s)" % m3.describe(msim))
+	else:
+		check(false, "the guided first plan has at least 3 steps for the monitoring test (%s)" % m1.describe(msim))
+	_fake_rethink = 0.1
+
+	# No key: no request is attempted at all.
+	var nokey := _jev_guide()
+	nokey.api_key = ""
+	nokey.read_env_key = false
+	var nd: BossBrain.Decision = await _guided_brain(nokey).decide_async(fsim)
+	check(nd.advice != null and nd.advice.error == "TYPESAFE_API_KEY is not set" and nd.advice.latency_ms < 50.0, "without a key the guide fails at once")
+
+
+## The Giant Bamboo fights through the real scene with the offline guide.
+func _test_boss_battle_guided() -> void:
+	print("[Boss battle autopilot (planner + heuristic guide + self-check)]")
+	Game.ai_config["boss_brain"] = BossBrain.Mode.PLANNER
+	Game.ai_config["boss_guide"] = LlmGuide.Backend.HEURISTIC
+	Game.ai_config["boss_self_check"] = true
+	var battle := await _autopilot_battle(["giant_bamboo"])
+	var brain := battle.brain
+	var advised := brain.history.filter(func(d): return d.advice != null)
+	check(battle.battle_over and brain.guide.backend == LlmGuide.Backend.HEURISTIC and brain.self_check, "battle ends with the guided brain built from the config")
+	check(brain.consults > 0 and advised.size() == brain.consults and advised.all(func(d): return d.advice.ok),
+		"the guide was consulted on replanning (%d times, %d overrides)" % [brain.consults, brain.guide_overrides])
+	check(battle.overlay._text.text.contains("Self: HP"), "overlay shows the self-model")
+	print("      winner: %s, %s" % ["player" if battle.victory else "npc/draw", brain.stats_summary()])
+	Game.ai_config["boss_guide"] = LlmGuide.Backend.OFF
 	battle.queue_free()
 	await get_tree().process_frame
 

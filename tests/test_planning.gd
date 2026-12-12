@@ -18,6 +18,9 @@ func run() -> void:
 	_test_planner_goals()
 	_test_planner_executes()
 	_test_brain()
+	_test_self_model()
+	_test_guide()
+	_test_monitor()
 
 
 func check(cond: bool, msg: String) -> void:
@@ -516,3 +519,312 @@ func _test_brain() -> void:
 	var m := _brain(BossBrain.Mode.MINIMAX)
 	check(m.decide(_boss_sim()).source == "minimax", "minimax mode uses the plain search")
 	check(brain.history.size() == 2 and brain.stats_summary().length() > 0, "history and summary are kept")
+
+
+# --- Self-awareness and the LLM guide ------------------------------------------------
+
+func _brain_with_self_check() -> BossBrain:
+	var b := _brain()
+	b.self_check = true
+	return b
+
+
+func _test_self_model() -> void:
+	print("[Self-model: prediction errors, estimates, self-check]")
+	var sim := _boss_sim()
+	var boss := _u(sim, "giant_bamboo")
+	var ninja := _u(sim, "ninja")
+	var knight := _u(sim, "knight")
+	ninja.hp = 30
+	knight.hp = 40
+	var brain := _brain_with_self_check()
+	var sm := brain.self_model
+	var d1 := brain.decide(sim)
+	check(sm.rounds == 1 and sm.damage_history.is_empty() and sm.last_surprises.is_empty(), "first turn: observed, nothing to compare yet")
+	sim.apply(d1.action, 1)
+	# The heroes fight back instead of passing: 12 damage to the boss and a 5 HP heal.
+	var healed := knight if d1.action.targets.has(ninja.index) else ninja
+	boss.hp -= 12
+	healed.hp += 5
+	_player_passes(sim)
+	var d2 := brain.decide(sim)
+	check(sm.damage_history == [12] and is_equal_approx(sm.damage_rate(), 12.0), "the boss notices 12 damage its model did not predict (%s)" % str(sm.damage_history))
+	check(sm.hero_gains.get(healed.index, 0) == 5 and sm.last_surprises.size() == 2,
+		"and the 5 HP %s gained beyond the prediction (%s)" % [healed.display_name(), " | ".join(sm.last_surprises)])
+	var state := PlanModel.from_sim(sim)
+	var eff := boss.hp + boss.shield
+	check(sm.rounds_to_live(state) == ceili(eff / 12.0), "rounds to live = effective HP / damage rate (%d)" % sm.rounds_to_live(state))
+	check(sm.summary(state)["damage_taken_per_round"] == 12.0 and sm.accuracy(state)["hero_recovery_beyond_model"].has(healed.display_name()),
+		"the summaries carry the estimates for the guide")
+	sim.apply(d2.action, 1)
+	boss.stun = 1
+	_player_passes(sim)
+	var d3 := brain.decide(sim)
+	check(d3.source == "pass" and sm.stuns == 1 and sm.last_surprises.has("I am stunned and lose this turn") and sm.stun_rate() > 0.0,
+		"a stunned turn is counted as a lost turn")
+
+	# Self-check: the boss drops below 50 % HP while a plan is running.
+	for self_check in [true, false]:
+		sim = _boss_sim()
+		boss = _u(sim, "giant_bamboo")
+		boss.hp = 90
+		brain = _brain()
+		brain.self_check = self_check
+		var e1 := brain.decide(sim)
+		if e1.remaining.is_empty():
+			check(false, "the first plan has more than one step (%s)" % e1.describe(sim))
+			continue
+		sim.apply(e1.action, 1)
+		boss.hp = 60
+		_player_passes(sim)
+		var e2 := brain.decide(sim)
+		if self_check:
+			var kinds := []
+			for c in e2.plan.candidates:
+				kinds.append(c["goal"].kind)
+			check(e2.replanned and e2.reason == "self-check: I fell below 50% HP" and brain.self_checks == 1 and brain.self_model.plans_rethought == 1,
+				"self-check: falling below 50%% HP makes the boss rethink its plan (%s)" % e2.reason)
+			check(kinds.has("recover"), "and the rethink weighs Recover, which the old plan never considered (%s)" % str(kinds))
+		else:
+			check(not e2.reason.begins_with("self-check"), "without self-check the stale-free plan simply continues (%s)" % e2.describe(sim))
+
+	# The guide's self-assessment is kept and shows up in later reports.
+	sm = BossSelfModel.new()
+	sm.record_assessment(-1.0, -1.0)
+	check(sm.assessment.is_empty(), "no assessment is recorded when no yes/no question was answered")
+	sm.record_assessment(0.724, 0.31)
+	var st := PlanModel.from_sim(_boss_sim())
+	check(sm.assessment["danger"] == 0.72 and sm.assessment["defend"] == 0.31 and sm.summary(st)["last_self_assessment"]["danger"] == 0.72,
+		"the decision model's danger / defend probabilities are kept for later reports")
+
+
+## A decision-API response: same answer shapes for Jev and Gemini, only
+## the usage field names differ.
+func _decision_reply(probs: Dictionary, danger := 0.2, defend := 0.1, gemini := false) -> String:
+	var best := ""
+	for id in probs:
+		if best == "" or probs[id] > probs[best]:
+			best = id
+	var answers := {
+		"goal": {"type": "choice", "choice": best, "confidence": probs[best], "probabilities": probs},
+		"danger": {"type": "noul", "noul": danger},
+		"defend": {"type": "noul", "noul": defend},
+	}
+	if gemini:
+		return JSON.stringify({"answers": answers, "usage": {"total_input_tokens": 1200, "total_output_tokens": 0, "total_tokens": 1200}})
+	return JSON.stringify({"model": "jev-1.14.0", "answers": answers, "usage": {"input_tokens": 1100, "output_tokens": 9}})
+
+
+func _test_guide() -> void:
+	print("[Decision-model guide: goals, state, requests, answers, stance, heuristic]")
+	var sim := _boss_sim()
+	var monk := _u(sim, "monk")
+	monk.hp = 22
+	var state := PlanModel.from_sim(sim)
+	var p := _planner()
+	var result := p.decide(state)
+	var ids := []
+	var found_ids: Array[String] = []
+	for c in result.candidates:
+		ids.append(c["goal"].id())
+		if c["found"]:
+			found_ids.append(c["goal"].id())
+	var unique := {}
+	for id in ids:
+		unique[id] = true
+	check(unique.size() == ids.size() and ids.has("kill_%d" % monk.index) and ids.has("burn_all") and ids.has("fortify"),
+		"every candidate goal has a stable unique id (%s)" % str(ids))
+
+	var other_id := ""
+	for id in found_ids:
+		if id != result.goal.id() and other_id == "":
+			other_id = id
+	var alt := p.choose(result, other_id)
+	check(alt != result and alt.found and alt.goal.id() == other_id and alt.length() > 0 and alt.end_state != null and alt.candidates == result.candidates,
+		"choose() switches to another goal's verified plan (%s)" % alt.describe(state))
+	check(p.choose(result, "kill_99") == result and p.choose(result, result.goal.id()) == result,
+		"an unknown id or the planner's own goal keeps the planner's plan")
+
+	var jev := LlmGuide.new()
+	jev.backend = LlmGuide.Backend.JEV
+	jev.api_key = "test-key"
+	var brief := jev.build_brief(state, result, BossSelfModel.new(), "", "no plan")
+	var cands: Array = brief["candidates"]
+	check(cands.size() == found_ids.size() and cands[0]["planner_rank"] == 1 and cands[0]["id"] == result.goal.id()
+		and brief["unreachable_goals"].size() == ids.size() - found_ids.size(),
+		"state: goals with a plan, ranked by utility (top = planner's pick), the rest listed as unreachable")
+	var monk_entry: Dictionary = {}
+	for h in brief["heroes"]:
+		if h["name"] == "Monk":
+			monk_entry = h
+	check(monk_entry.get("hp", 0) == 22 and str(monk_entry.get("abilities", [])).contains("Heal"), "state: heroes with HP and their abilities (Monk can heal)")
+	var locks := {}
+	for sk in brief["your_skills"]:
+		locks[sk["name"]] = sk.get("locked_because", "")
+	check(locks.get("Regrow", "") == "only below 50% HP" and locks.get("Thorn Storm", "") == "needs enraged, phase2" and locks.get("Root Slam", "x") == "",
+		"state: the boss knows which of its skills are locked and why (%s)" % str(locks))
+	var kill_monk: Dictionary = {}
+	for c in cands:
+		if c["id"] == "kill_%d" % monk.index:
+			kill_monk = c
+	check(kill_monk.get("predicted_outcome", []).has("Monk dies") and kill_monk.get("kind", "") == "kill" and brief["you"]["rounds_to_live"] == BossSelfModel.SAFE_ROUNDS,
+		"state: each plan's kind and predicted outcome, the boss's rounds to live (%s)" % str(kill_monk.get("predicted_outcome", [])))
+
+	# Requests: one call, three atomic questions.
+	var body := jev.request_body(brief)
+	var q: Dictionary = body["questions"]
+	check(jev.request_url() == "https://api.typesafe.ai/v1/systemone" and body["model"] == "jev-1.14.0" and body["state"] == brief
+		and q["goal"]["type"] == "choice" and q["goal"]["criteria"].keys() == Array(found_ids)
+		and q["danger"]["type"] == "noul" and q["defend"]["criteria"].has("true"),
+		"Jev request: state object + goal choice over planned goals + danger/defend yes/no questions")
+	check(str(q["goal"]["criteria"]["kill_%d" % monk.index]).contains("Monk dies") and not JSON.stringify(body).contains("test-key"),
+		"each option describes its plan and outcome; the key never goes into the body")
+	check(jev.request_headers().has("Authorization: Bearer test-key"), "Jev auth: bearer token")
+	var gem := LlmGuide.new()
+	gem.backend = LlmGuide.Backend.GEMINI
+	gem.api_key = "g-key"
+	var gbody := gem.request_body(brief)
+	check(gem.request_url() == "https://generativelanguage.googleapis.com/v1beta/decisions" and gbody["model"] == "gemini-decision-1"
+		and gbody["input"] is String and str(gbody["input"]).contains(result.goal.id()) and not gbody.has("state")
+		and gbody["questions"]["danger"]["criteria"].has("true_description") and gem.request_headers().has("x-goog-api-key: g-key"),
+		"Gemini request: report as text input, Gemini's yes/no criteria names, x-goog-api-key")
+	var nokey := LlmGuide.new()
+	nokey.backend = LlmGuide.Backend.GEMINI
+	nokey.read_env_key = false
+	check(nokey.credentials_problem() == "GEMINI_API_KEY is not set" and nokey.request_headers().size() == 1, "without a key the guide reports which env var is missing")
+
+	# Answers.
+	var cids := LlmGuide.candidate_ids(brief)
+	var probs := {}
+	for id in cids:
+		probs[id] = 0.1 / (cids.size() - 1)
+	probs[cids[-1]] = 0.9
+	var a := LlmGuide.parse_response(200, _decision_reply(probs, 0.72, 0.1), cids)
+	check(a.ok and a.model_choice == cids[-1] and is_equal_approx(a.danger, 0.72) and is_equal_approx(a.defend, 0.1)
+		and a.input_tokens == 1100 and a.model == "jev-1.14.0" and a.probabilities.size() == cids.size(),
+		"Jev answer: choice, probabilities, danger/defend and usage are read")
+	var ga := LlmGuide.parse_response(200, _decision_reply(probs, 0.3, 0.2, true), cids)
+	check(ga.ok and ga.input_tokens == 1200 and ga.model_choice == cids[-1], "Gemini answer: same shapes, Gemini's usage field")
+	check(LlmGuide.parse_response(200, _decision_reply({"kill_99": 1.0}), cids).error == "goal 'kill_99' is not a candidate", "a goal outside the candidates is rejected")
+	check(LlmGuide.parse_response(200, JSON.stringify({"answers": {}}), cids).error == "no answer to the goal question", "a missing goal answer is a failure")
+	check(LlmGuide.parse_response(422, JSON.stringify({"detail": [{"loc": ["body", "questions"], "msg": "field required", "type": "missing"}]}), cids).error == "HTTP 422: field required",
+		"Jev validation errors keep the message")
+	check(LlmGuide.parse_response(400, JSON.stringify({"error": {"code": "safety", "message": "blocked"}}), cids).error == "HTTP 400: blocked",
+		"Gemini errors keep the message")
+	check(not LlmGuide.parse_response(200, "<html>bad gateway</html>", cids).ok, "a non-JSON body is a failure")
+
+	# Combining the answers: stance filter and confidence threshold.
+	var kinds := {}
+	for c in cands:
+		kinds[c["id"]] = c["kind"]
+	var fort_id := ""
+	var kill_id := ""
+	for id in cids:
+		if kinds[id] == "fortify":
+			fort_id = id
+		elif kill_id == "" and kinds[id] == "kill":
+			kill_id = id
+	var mixed := {}
+	for id in cids:
+		mixed[id] = 0.0
+	mixed[kill_id] = 0.55
+	mixed[fort_id] = 0.45
+	var attack := LlmGuide.parse_response(200, _decision_reply(mixed, 0.2, 0.1), cids)
+	jev.resolve(attack, brief)
+	check(attack.stance == "attack" and attack.goal_id == kill_id and is_equal_approx(attack.confidence, 1.0) and not attack.deferred,
+		"stance attack: the best attacking goal is picked (%s)" % attack.summary())
+	var defend := LlmGuide.parse_response(200, _decision_reply(mixed, 0.8, 0.7), cids)
+	jev.resolve(defend, brief)
+	check(defend.stance == "defend" and defend.goal_id == fort_id and defend.model_choice == kill_id,
+		"stance defend: the defensive goal wins although the choice question preferred %s (%s)" % [kill_id, defend.summary()])
+	var flat := {}
+	for id in cids:
+		flat[id] = 1.0 / cids.size()
+	var unsure := LlmGuide.parse_response(200, _decision_reply(flat, 0.2, -1.0), cids)
+	unsure.defend = -1.0
+	jev.min_confidence = 0.5
+	jev.resolve(unsure, brief)
+	check(unsure.stance == "" and unsure.deferred and unsure.confidence < 0.5, "a flat distribution is below the threshold: deferred to the planner (%s)" % unsure.summary())
+	jev.min_confidence = 0.3
+
+	var hb := {"you": {"hp": 40, "max_hp": 150, "rounds_to_live": 2, "damage_taken_per_round": 20.0},
+		"planner_accuracy": {"plan_break_rate_per_round": 0.25, "stun_rate_per_turn": 0.0},
+		"utility_meaning": "evaluation gain per boss action",
+		"candidates": [{"id": "kill_1", "goal": "Kill Knight", "kind": "kill", "length": 4, "utility": 12.0}, {"id": "recover", "goal": "Recover", "kind": "recover", "length": 1, "utility": 8.0}]}
+	var h := LlmGuide.heuristic(hb)
+	check(h.goal_id == "recover" and h.danger > 0.9, "heuristic: a 1-step recovery beats a 4-step kill the boss will not live to finish")
+	hb["you"]["rounds_to_live"] = BossSelfModel.SAFE_ROUNDS
+	hb["planner_accuracy"]["plan_break_rate_per_round"] = 0.0
+	check(LlmGuide.heuristic(hb).goal_id == "kill_1", "heuristic: safe and unbroken, the higher utility wins")
+
+	# Through the brain.
+	var brain := _brain()
+	brain.guide = LlmGuide.new()
+	brain.guide.backend = LlmGuide.Backend.HEURISTIC
+	var gsim := _boss_sim()
+	_u(gsim, "monk").hp = 22
+	var d := brain.decide(gsim)
+	check(d.advice != null and d.advice.ok and d.advice.source == "heuristic" and d.plan.goal.id() == d.advice.goal_id
+		and brain.consults == 1 and brain.guide.consults == 1 and d.planner_goal != "" and not brain.self_model.assessment.is_empty(),
+		"brain + heuristic guide: the advised goal's plan runs and the assessment is kept (%s)" % d.describe(gsim))
+	var sync_brain := _brain()
+	sync_brain.guide = LlmGuide.new()
+	sync_brain.guide.backend = LlmGuide.Backend.JEV
+	sync_brain.guide.read_env_key = false
+	var sd := sync_brain.decide(gsim)
+	check(sd.advice == null and sd.source == "plan" and sync_brain.consults == 0, "synchronous decide() never waits on the network guide")
+
+
+func _test_monitor() -> void:
+	print("[Decision-model guide: per-turn self-monitoring]")
+	var mb := {"you": {"hp": 50, "max_hp": 150, "rounds_to_live": 2, "damage_taken_per_round": 25.0},
+		"planner_accuracy": {"plan_break_rate_per_round": 0.1, "stun_rate_per_turn": 0.0},
+		"current_plan": {"goal": "Kill Knight", "kind": "kill", "steps_done": 1, "remaining_steps": ["Sap Surge", "Bamboo Spear -> Knight", "Bamboo Spear -> Knight"]}}
+	var m := LlmGuide.heuristic_monitor(mb)
+	check(m.ok and m.rethink >= 0.6 and m.danger > 0.9, "heuristic monitor: 3 steps left but 2 rounds to live -> rethink (%s)" % m.summary())
+	mb["you"]["rounds_to_live"] = 10
+	check(LlmGuide.heuristic_monitor(mb).rethink < 0.6, "heuristic monitor: enough time left -> keep the plan")
+
+	var sim := _boss_sim()
+	var state := PlanModel.from_sim(sim)
+	var p := _planner()
+	var plan := p.decide(state)
+	var gem := LlmGuide.new()
+	gem.backend = LlmGuide.Backend.GEMINI
+	gem.api_key = "g-key"
+	var remaining: Array[PlanModel.PlanAction] = []
+	remaining.assign(plan.steps.slice(1))
+	var brief := gem.build_monitor_brief(state, BossSelfModel.new(), plan, remaining, 1)
+	var body := gem.request_body(brief, gem.monitor_questions())
+	check(brief["current_plan"]["goal"] == plan.goal.name and brief["current_plan"]["remaining_steps"].size() == remaining.size()
+		and not brief.has("candidates") and body["questions"].keys() == ["rethink", "danger"] and body["questions"]["rethink"]["criteria"].has("true_description"),
+		"monitor request: running plan and its remaining steps, rethink + danger yes/no questions")
+	var ok := LlmGuide.parse_monitor_response(200, JSON.stringify({"answers": {"rethink": {"type": "noul", "noul": 0.81, "confidence": 0.81},
+		"danger": {"type": "noul", "noul": 0.4, "confidence": 0.6}}, "usage": {"total_input_tokens": 700}}))
+	check(ok.ok and is_equal_approx(ok.rethink, 0.81) and is_equal_approx(ok.danger, 0.4) and ok.input_tokens == 700, "monitor answer: rethink and danger read")
+	check(LlmGuide.parse_monitor_response(200, JSON.stringify({"answers": {"danger": {"noul": 0.4}}})).error == "no answer to the rethink question"
+		and LlmGuide.parse_monitor_response(429, JSON.stringify({"error": {"code": 429, "message": "quota"}})).error == "HTTP 429: quota",
+		"monitor answer: a missing rethink or an HTTP error is a failure")
+
+	# Through the brain (offline monitor): asked only while a plan continues.
+	sim = _boss_sim()
+	var boss := _u(sim, "giant_bamboo")
+	var brain := _brain()
+	brain.monitor = true
+	brain.guide = LlmGuide.new()
+	brain.guide.backend = LlmGuide.Backend.HEURISTIC
+	var d1 := brain.decide(sim)
+	check(d1.monitor == null and brain.monitor_checks == 0, "no monitoring on a turn that plans anyway")
+	sim.apply(d1.action, 1)
+	boss.hp -= 70   # a brutal hero turn: rounds to live collapses
+	_player_passes(sim)
+	var left := d1.remaining.size()
+	var d2 := brain.decide(sim)
+	var rtl := brain.self_model.rounds_to_live(PlanModel.from_sim(sim))
+	check(d2.monitor != null and d2.monitor.ok and brain.monitor_checks == 1, "a continuing plan is checked by the monitor (%s)" % d2.describe(sim))
+	if left > rtl:
+		check(d2.replanned and d2.reason.begins_with("self-check: guide doubts the plan") and brain.monitor_rethinks == 1 and brain.self_checks == 1,
+			"%d steps left, %d rounds to live: the boss drops the plan (%s)" % [left, rtl, d2.reason])
+	else:
+		check(not d2.replanned and brain.monitor_rethinks == 0, "%d steps left, %d rounds to live: the plan continues" % [left, rtl])
+	check(brain.self_model.assessment.has("danger"), "the monitor's danger estimate is kept by the self-model")

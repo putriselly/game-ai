@@ -213,3 +213,100 @@ Dijalankan oleh `tests/experiments_planning.gd` (`godot --headless --path . res:
 - Catatan: 10 tes aturan skill di `tests/test_battle.gd` sudah gagal di `origin/kbTahap1` karena
   multiplier elemen (Fire → Wind ×2, dll.) mengubah angka damage yang diharapkan tes; perlu diperbarui
   terpisah sebelum tes planning ditambahkan.
+
+## 10. Perluasan: panduan model keputusan dan kesadaran diri boss
+
+Status: **diimplementasikan dan diuji** (12 Des 2026, branch `part-4`). Kode: `scripts/battle/boss_self_model.gd`,
+`scripts/battle/llm_guide.gd`, perubahan di `boss_brain.gd`, `boss_planner.gd`, `battle.gd`, `debug_overlay.gd`.
+
+**Masalah yang ditangani.** Planner merencanakan di dunia *relaxed* (hero dianggap pass), sehingga ia tidak
+melihat heal Monk, shield, stun Knight, maupun berapa lama boss masih hidup. Di eksperimen E3, goal yang dipilih
+93 % "kill" dan fortify/burn-all tidak pernah dipilih; rencana yang basi baru ketahuan saat prasyaratnya gagal.
+Perluasan ini memberi boss (1) model diri yang mengukur kesalahan modelnya sendiri dan (2) pemandu eksternal
+berupa **model keputusan** (*decision model*) yang memilih di antara goal yang sudah diverifikasi planner.
+
+### 10.1 Model diri (`BossSelfModel`)
+
+Setelah tiap aksi boss, model diri menyimpan prediksi `PlanModel` untuk giliran boss berikutnya (dunia relaxed).
+Pada giliran berikutnya prediksi itu dibandingkan dengan state nyata; selisihnya adalah ulah hero:
+
+| Diukur | Dipakai untuk |
+| --- | --- |
+| HP + shield boss yang hilang di luar prediksi, rata-rata 3 ronde | `damage_taken_per_round`, `rounds_to_live` |
+| HP + shield hero yang naik di luar prediksi (heal, shield, atau boss meleset) | siapa yang membatalkan rencana |
+| Giliran yang hilang karena stun | `stun_rate_per_turn` |
+| Rencana yang patah / selesai / dibuang per ronde rencana berjalan | `plan_break_rate_per_round` (prior 0,5 patah per 4 ronde ≈ laju terukur planner default) |
+| Jawaban ya/tidak terakhir dari pemandu (danger, defend) | dimasukkan kembali ke laporan berikutnya |
+
+**Self-check deterministik** (`BossBrain.self_check`): replan saat status boss sendiri membuka goal yang belum
+pernah ditimbang rencana yang sedang berjalan (turun di bawah 50 % HP → Regrow/Recover; fase 2 → Thorn Storm).
+
+### 10.2 Pemandu model keputusan (`LlmGuide`)
+
+Model keputusan ("System 1") tidak menghasilkan teks: diberi *state* dan pertanyaan berpilihan, ia mengembalikan
+probabilitas tiap pilihan dalam satu *forward pass* (±0,2-0,4 detik). Backend:
+
+| Backend | Endpoint | Kunci | Biaya |
+| --- | --- | --- | --- |
+| `gemini` (**default**) | `POST https://generativelanguage.googleapis.com/v1beta/decisions`, model `gemini-decision-1` | `GEMINI_API_KEY` (gratis dari aistudio.google.com → *Get API key*) | tier gratis (±200 request/menit, 10.000/hari; data tier gratis boleh dipakai Google untuk perbaikan produk, yang dikirim hanya state game) |
+| `jev` | `POST https://api.typesafe.ai/v1/systemone`, model `jev-1.14.0` (versi dikunci) | `TYPESAFE_API_KEY` | berbayar per token input |
+| `heuristic` | offline | - | pengganti deterministik untuk tes dan baseline, **bukan** model |
+
+Satu request per konsultasi, berisi laporan situasi (diri boss, skill yang terkunci dan alasannya, hero beserta
+kemampuannya, akurasi planner, kandidat rencana dengan prediksi hasilnya) dan tiga **pertanyaan atomik**;
+jawabannya digabung di kode:
+
+| Pertanyaan | Tipe | Dipakai sebagai |
+| --- | --- | --- |
+| `goal`: goal mana yang dikejar? | choice; pilihan = id goal yang **punya rencana terverifikasi** | probabilitas tiap goal |
+| `defend`: bertahan/memulihkan diri lebih menguntungkan daripada menyerang? | ya/tidak | sikap (*stance*): menyaring goal ke fortify/recover atau kill/burn-all |
+| `danger`: boss kalah dalam 3 ronde? | ya/tidak | penilaian diri; disimpan model diri, tampil di log dan overlay |
+
+Aturan gabungan: sikap = defend jika P(defend) ≥ 0,5; goal = probabilitas tertinggi di antara goal yang sesuai
+sikap (semua goal jika tidak ada yang sesuai); jika probabilitasnya (dinormalisasi dalam sikap itu) < `min_confidence`
+(0,3) pilihan planner yang dipakai ("ragu"). Pemandu hanya ditanya saat replan dengan ≥ 2 goal yang punya rencana.
+
+**Monitor per giliran** (`BossBrain.monitor`): selama rencana berjalan, tiap giliran ditanya `rethink`
+("tinggalkan rencana sekarang?") dan `danger`; P(rethink) ≥ 0,6 memicu replan dengan alasan
+`self-check: guide doubts the plan`, lalu goal baru ditanyakan seperti biasa.
+
+**Pengaman.** Pemandu tidak bisa memilih aksi atau goal yang tidak diverifikasi planner. Semua kegagalan (tanpa
+kunci, jaringan, timeout, jawaban tidak valid, HTTP error) membuat boss memakai pilihan planner, jadi boss tidak
+pernah macet. HTTP 429/5xx dicoba ulang maksimal 2 kali (menghormati `Retry-After`, jeda maks. 5 detik). Kunci
+dibaca dari environment dan tidak pernah ditulis ke body atau transkrip. Setiap konsultasi dicatat di
+`user://llm_guide_log.jsonl`.
+
+### 10.3 Konfigurasi dan cara menjalankan
+
+- `Game.ai_config`: `boss_guide` (default `gemini` bila `GEMINI_API_KEY` ada, lalu `jev` bila `TYPESAFE_API_KEY` ada,
+  selain itu `off`), `guide_model` (`""` = default backend), `guide_min_confidence`, `guide_monitor`, `boss_self_check`.
+  Semua bisa diubah dari overlay F1 (Guide, Min conf, Monitor, Self-check).
+- Tes: `godot --headless --path . res://tests/test_runner.tscn` (tidak pernah memanggil jaringan; API dipalsukan).
+- Eksperimen: `EXP_ONLY=guide godot --headless --path . res://tests/experiments_planning_runner.tscn`; baris API
+  hanya dengan `EXP_LLM=1` dan kunci yang sesuai (`EXP_LLM_GAMES`, default 8).
+- Screenshot: `GUIDE=gemini SHOTS=docs/figures/game godot --path . res://tests/screenshot_runner.tscn`.
+
+### 10.4 Hasil sementara (offline, 30 pertandingan, lihat `experiments_planning.md` bagian 7)
+
+| Otak boss | Win rate boss | Sisa HP boss | Replan basi/game | Self-check/game | Override panduan | Monitor/game (rethink) |
+| --- | --- | --- | --- | --- | --- | --- |
+| planner (default) | 63 % | 6,3 | 0,87 | 0 | - | - |
+| + self-check | 63 % | 7,1 | 0,87 | 0,67 | - | - |
+| + self-check + panduan heuristik | 50 % | 4,6 | 1,00 | 0,47 | 12 % | - |
+| + self-check + panduan heuristik + monitor | 50 % | 4,6 | 1,00 | 0,83 | 11 % | 3,40 (0,37) |
+| + self-check + panduan Gemini + monitor | belum diukur (perlu `GEMINI_API_KEY`) | | | | | |
+
+Self-check deterministik aktif 0,67 kali per pertandingan tetapi tidak mengubah hasil: saat menimbang ulang,
+planner hampir selalu memilih goal kill lagi (Recover 2 %).
+Pengganti heuristik memilih rencana yang lebih pendek (bunuh Monk/Ninja dalam 2 langkah, bukan Knight dalam 3) dan
+Recover saat sisa umur ≤ 3 ronde; win rate boss turun 13 poin. Monitor heuristik membuang 0,37 rencana/game tanpa
+mengubah hasil. Baseline yang dijadikan pembanding untuk panduan Gemini adalah baris planner (63 %).
+
+### 10.5 Batasan dan pertanyaan terbuka
+
+- Gemini dan Jev **belum diukur** dengan API asli (belum ada kunci di mesin pengembangan); format request/response
+  mengikuti dokumentasi resmi dan diuji dengan API palsu.
+- Pengganti heuristik justru menurunkan win rate boss: aturan "rencana pendek + bertahan saat terancam" yang tampak
+  masuk akal tidak otomatis lebih baik daripada utilitas planner. Ini alasan pemandu asli harus diukur, bukan diasumsikan.
+- Ambang `min_confidence` 0,3 dan `rethink` 0,6 belum dikalibrasi dengan data; dokumentasi Gemini menyarankan
+  kalibrasi dari contoh berlabel.

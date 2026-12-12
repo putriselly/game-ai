@@ -26,6 +26,7 @@ var csp := NpcCSP.new()
 ## Tahap 4: plan/execute/monitor/replan brain used when the NPC side has a boss.
 var brain: BossBrain
 var last_decision: BossBrain.Decision
+var _last_guide_error := ""
 var state_machine: StateMachine
 var round_number := 0
 var battle_over := false
@@ -101,7 +102,24 @@ func make_brain() -> BossBrain:
 	new_brain.planner.eval_name = cfg["eval"]
 	new_brain.planner.personality = cfg["personality"]
 	new_brain.fallback = make_ai()
+	new_brain.self_check = cfg["boss_self_check"]
+	new_brain.monitor = cfg["guide_monitor"]
+	new_brain.guide = make_guide()
 	return new_brain
+
+
+## Builds the boss's decision-model guide from Game.ai_config. HTTP requests
+## are sent from this scene; every consultation is appended to the JSONL
+## transcript.
+func make_guide() -> LlmGuide:
+	var cfg: Dictionary = Game.ai_config
+	var guide := LlmGuide.new()
+	guide.backend = cfg["boss_guide"]
+	guide.model = cfg["guide_model"]
+	guide.min_confidence = cfg["guide_min_confidence"]
+	guide.http_parent = self
+	guide.log_path = LlmGuide.DEFAULT_LOG_PATH
+	return guide
 
 
 ## True when a boss fights on the NPC side (the brain decides instead of CSP + minimax).
@@ -427,19 +445,38 @@ class NpcTurn extends State:
 			go_to(&"PlayerTurn")
 
 
-	## Boss turn: the brain plays the next plan step, or replans / falls back.
+	## Boss turn: the brain plays the next plan step, or replans (asking the
+	## decision-model guide when one is on) / falls back.
 	func _run_boss(b: Battle) -> void:
-		var decision := b.brain.decide(b.sim)
+		if b.brain.guide != null and b.brain.guide.is_async():
+			b.ui.set_turn("Enemy turn", "The boss weighs its options...")
+		var decision := await b.brain.decide_async(b.sim)
+		if b.battle_over or b.state_machine.current_state != self:
+			return
 		b.last_decision = decision
 		if decision.search != null:
 			b.last_search = decision.search
 		b.overlay.show_plan(decision, b.sim, b.brain)
 		if decision.replanned and decision.plan != null and decision.plan.found:
 			b.ui.log_line("Boss plans: %s." % decision.plan.describe(PlanModel.from_sim(b.sim)))
+		if decision.monitor != null and (decision.replanned or not decision.monitor.ok):
+			_log_advice(b, decision.monitor)
+		_log_advice(b, decision.advice)
 		b.ui.log_line("Boss %s (%.0f ms)." % [decision.describe(b.sim), decision.time_ms])
 		await b.perform(decision.action)
 		if b.state_machine.current_state == self and not b.check_battle_end():
 			go_to(&"PlayerTurn")
+
+
+	func _log_advice(b: Battle, advice: LlmGuide.Advice) -> void:
+		if advice == null:
+			return
+		if advice.ok:
+			b.ui.log_line("Guide (%s, %.0f ms): %s" % [advice.label(), advice.latency_ms, advice.summary()])
+		elif advice.error != b._last_guide_error:
+			# Same failure every turn (e.g. no API key): say it once.
+			b.ui.log_line("Guide unavailable (%s); the boss follows its planner." % advice.error)
+		b._last_guide_error = "" if advice.ok else advice.error
 
 
 class Finished extends State:

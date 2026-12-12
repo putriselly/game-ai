@@ -29,6 +29,8 @@ func _ready() -> void:
 	_root.set_anchors_and_offsets_preset(Control.PRESET_TOP_RIGHT)
 	_root.offset_left = -470
 	_root.offset_bottom = 640
+	# Wider content (the settings grid) grows to the left, never off-screen.
+	_root.grow_horizontal = Control.GROW_DIRECTION_BEGIN
 	_root.visible = false
 	add_child(_root)
 
@@ -63,6 +65,10 @@ func _ready() -> void:
 	_add_option(grid, "Plan heuristic", "plan_heuristic", BossPlanner.HEURISTIC_NAMES)
 	_add_option(grid, "Plan scoring", "plan_scoring", BossPlanner.SCORING_NAMES)
 	_add_spin(grid, "Max plan len", "max_plan_length", 1, 8, 1)
+	_add_option(grid, "Guide", "boss_guide", LlmGuide.BACKEND_NAMES)
+	_add_check(grid, "Self-check", "boss_self_check")
+	_add_spin(grid, "Min conf", "guide_min_confidence", 0.0, 1.0, 0.05)
+	_add_check(grid, "Monitor", "guide_monitor")
 
 	var compare := Button.new()
 	compare.text = "Compare algorithms on current state"
@@ -182,6 +188,36 @@ func show_plan(decision: BossBrain.Decision, sim: BattleSim, brain: BossBrain) -
 		lines.append("Goal [b]%s[/b] (score %.1f): %s" % [plan.goal.name, plan.score, " -> ".join(parts)])
 	if decision.replanned:
 		lines.append("[color=orange]Replanned: %s[/color]" % decision.reason)
+	lines.append("Self: %s" % brain.self_model.describe(PlanModel.from_sim(sim)))
+	for s in brain.self_model.last_surprises:
+		lines.append("   [color=gray]%s[/color]" % s)
+	if decision.monitor != null:
+		var m := decision.monitor
+		if m.ok:
+			lines.append("[color=cyan]Self-check (%s, %.0f ms): %s -> %s[/color]" % [m.label(), m.latency_ms, m.summary(),
+				"rethink" if decision.reason.begins_with("self-check: guide") else "keep plan"])
+		else:
+			lines.append("[color=red]Self-check failed: %s (plan kept)[/color]" % m.error)
+	var advice := decision.advice
+	if advice != null:
+		if advice.ok:
+			var verdict := "agrees with planner"
+			if advice.deferred:
+				verdict = "unsure, planner's %s kept" % decision.planner_goal
+			elif decision.guide_overrode():
+				verdict = "over planner's %s" % decision.planner_goal
+			lines.append("[color=cyan]Guide (%s, %.0f ms): %s  (%s)[/color]" % [advice.label(), advice.latency_ms,
+				advice.summary(), verdict])
+			var names := {}
+			if plan != null:
+				for c in plan.candidates:
+					names[c["goal"].id()] = c["goal"].name
+			var probs: Array[String] = []
+			for id in advice.probabilities:
+				probs.append("%s %.2f" % [names.get(id, id), advice.probabilities[id]])
+			lines.append("   p: " + ", ".join(probs))
+		else:
+			lines.append("[color=red]Guide failed: %s (planner's own pick kept)[/color]" % advice.error)
 	if plan != null and not plan.candidates.is_empty():
 		lines.append("Goals considered:")
 		for c in plan.candidates:
@@ -212,7 +248,7 @@ func _render() -> void:
 	if _decisions > 0:
 		text += "\n[i]Totals: %d decisions, %d nodes, %.1f ms (avg %.0f nodes)[/i]" % [
 			_decisions, _total_nodes, _total_time, float(_total_nodes) / _decisions]
-	else:
+	if text.strip_edges() == "":
 		text = "[i]No NPC decision yet.[/i]"
 	_text.text = text
 

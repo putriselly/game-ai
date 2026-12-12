@@ -41,7 +41,7 @@ sprite_folder = "res://assets/Actor/Monster/Bear"
 speed = 40.0
 
 [node name="BambooKing" parent="Enemies" unique_id=1500000005 instance=ExtResource("4_enemy")]
-position = Vector2(424, 328)
+position = Vector2(424, 264)
 encounter_id = "bamboo_king"
 enemy_party = Array[String](["giant_bamboo"])
 requires_defeated = Array[String](["bamboo_patrol", "bomber_squad", "bear_den"])

@@ -13,7 +13,10 @@ var games_per_config := 30
 var position_samples := 30
 ## Boss max HP override (env EXP_BOSS_HP) for balance sweeps; 0 = roster value.
 var boss_hp_override := 0
-## Env EXP_ONLY = model|search|goals|execution|brains|ablation runs one section.
+## Env EXP_ONLY = model|search|goals|execution|brains|ablation|guide runs one section.
+## Env EXP_LLM=1 adds the decision-model guides to section 7 (real API
+## calls): Gemini Decisions (free tier) when GEMINI_API_KEY is set, Jev (paid)
+## when TYPESAFE_API_KEY is set; EXP_LLM_GAMES = games per configuration (default 8).
 var only := ""
 var out: Array[String] = []
 var rng := RandomNumberGenerator.new()
@@ -49,6 +52,8 @@ func _run() -> void:
 		_exp_brains()
 	if only in ["", "ablation"]:
 		_exp_ablation(positions)
+	if only in ["", "guide"]:
+		await _exp_guide()
 	out.append("\n_Total waktu eksperimen: %.1f detik._\n" % ((Time.get_ticks_msec() - t0) / 1000.0))
 	var text := "\n".join(out)
 	if only == "" and boss_hp_override == 0:
@@ -164,6 +169,44 @@ func _play(sim: BattleSim, brain: BossBrain, player: MinimaxAI, record: Array = 
 
 
 func _series(make_brain: Callable, player_depth := 2, flat := false) -> Dictionary:
+	var results: Array = []
+	for g in range(games_per_config):
+		results.append(_play(_new_game(g, flat), make_brain.call(), _player_ai(player_depth)))
+	return _tally(results)
+
+
+## [method _play] for brains whose guide answers over the network.
+func _play_async(sim: BattleSim, brain: BossBrain, player: MinimaxAI) -> Dictionary:
+	var boss_ms := 0.0
+	var decisions := 0
+	var skills := {}
+	var reasons := {}
+	while not sim.is_terminal():
+		if sim.side_to_move == BattleSim.PLAYER:
+			sim.apply(player.decide(sim).action, 1)
+		else:
+			var d: BossBrain.Decision = await brain.decide_async(sim)
+			boss_ms += d.time_ms
+			decisions += 1
+			if not d.action.is_pass():
+				skills[d.action.skill.id] = skills.get(d.action.skill.id, 0) + 1
+			if d.replanned:
+				reasons[d.reason] = reasons.get(d.reason, 0) + 1
+			sim.apply(d.action, 1)
+	var boss := sim.side_units(BattleSim.NPC)[0]
+	return {"winner": sim.winner(), "turns": sim.turn, "boss_hp": boss.hp, "decisions": decisions,
+		"ms": boss_ms / float(maxi(1, decisions)), "skills": skills, "reasons": reasons, "brain": brain}
+
+
+func _series_async(make_brain: Callable, games: int, player_depth := 2) -> Dictionary:
+	var results: Array = []
+	for g in range(games):
+		results.append(await _play_async(_new_game(g), make_brain.call(), _player_ai(player_depth)))
+	return _tally(results)
+
+
+## Aggregates [method _play] results (per-game averages).
+func _tally(results: Array) -> Dictionary:
 	var wins := 0
 	var draws := 0
 	var turns := 0
@@ -177,9 +220,18 @@ func _series(make_brain: Callable, player_depth := 2, flat := false) -> Dictiona
 	var fallbacks := 0
 	var steps := 0
 	var continued := 0
-	for g in range(games_per_config):
-		var brain: BossBrain = make_brain.call()
-		var r := _play(_new_game(g, flat), brain, _player_ai(player_depth))
+	var self_checks := 0
+	var consults := 0
+	var overrides := 0
+	var guide_failures := 0
+	var deferrals := 0
+	var monitors := 0
+	var rethinks := 0
+	var guide_ms := 0.0
+	var tokens := 0
+	var goal_kinds := {}
+	for r in results:
+		var brain: BossBrain = r["brain"]
 		if r["winner"] == BattleSim.NPC:
 			wins += 1
 		elif r["winner"] == -1:
@@ -197,11 +249,28 @@ func _series(make_brain: Callable, player_depth := 2, flat := false) -> Dictiona
 		fallbacks += brain.fallbacks
 		steps += brain.steps_executed
 		continued += brain.steps_continued
-	var n := float(games_per_config)
+		self_checks += brain.self_checks
+		consults += brain.consults
+		overrides += brain.guide_overrides
+		guide_failures += brain.guide_failures
+		deferrals += brain.guide_deferrals
+		monitors += brain.monitor_checks
+		rethinks += brain.monitor_rethinks
+		if brain.guide != null:
+			guide_ms += brain.guide.total_latency_ms
+			tokens += brain.guide.input_tokens
+		for d in brain.history:
+			if d.replanned and d.plan != null and d.plan.found:
+				goal_kinds[d.plan.goal.kind] = goal_kinds.get(d.plan.goal.kind, 0) + 1
+	var n := float(maxi(1, results.size()))
 	return {"wins": wins, "draws": draws, "win_rate": 100.0 * wins / n, "turns": turns / n, "boss_hp": boss_hp / n,
 		"ms": ms / float(maxi(1, decisions)), "decisions": decisions / n, "skills": skills, "reasons": reasons,
 		"plans": plans / n, "replans": replans / n, "fallbacks": fallbacks / n,
-		"continuation": 100.0 * continued / float(maxi(1, steps)), "steps": steps / n}
+		"continuation": 100.0 * continued / float(maxi(1, steps)), "steps": steps / n,
+		"self_checks": self_checks / n, "consults": consults / n, "overrides": 100.0 * overrides / float(maxi(1, consults)),
+		"guide_failures": guide_failures, "deferrals": 100.0 * deferrals / float(maxi(1, consults)),
+		"monitors": monitors / n, "rethinks": rethinks / n, "guide_ms": guide_ms / float(maxi(1, consults + monitors)), "tokens": tokens / n,
+		"goal_kinds": goal_kinds, "games": results.size()}
 
 
 var stunned_positions := 0
@@ -478,3 +547,64 @@ func _exp_ablation(positions: Array) -> void:
 	for c in configs:
 		var s := _series(c["make"], 2, true)
 		out.append("| %s | %.0f %% | %d | %.1f | %.1f | %.2f | %.0f %% | %.1f |" % [c["label"], s["win_rate"], s["draws"], s["turns"], s["boss_hp"], s["plans"], s["continuation"], s["ms"]])
+
+
+# --- E7: self-awareness and the LLM guide ------------------------------------------------
+
+func _guided_brain(backend: LlmGuide.Backend, self_check: bool, monitor := false) -> BossBrain:
+	var b := _brain(BossBrain.Mode.PLANNER)
+	b.self_check = self_check
+	b.monitor = monitor
+	if backend != LlmGuide.Backend.OFF:
+		b.guide = LlmGuide.new()
+		b.guide.backend = backend
+		b.guide.http_parent = self
+		if b.guide.is_async():
+			b.guide.log_path = LlmGuide.DEFAULT_LOG_PATH
+	return b
+
+
+func _goal_mix(kinds: Dictionary) -> String:
+	var total := 0
+	for k in kinds:
+		total += kinds[k]
+	var parts: PackedStringArray = []
+	for k in ["kill", "burn_all", "fortify", "recover"]:
+		parts.append("%s %.0f %%" % [k, 100.0 * kinds.get(k, 0) / float(maxi(1, total))])
+	return ", ".join(parts)
+
+
+func _exp_guide() -> void:
+	out.append("\n## 7. Kesadaran diri (self-model) dan panduan model keputusan\n")
+	out.append("Self-model: setiap giliran boss membandingkan state nyata dengan prediksi model relaxed (damage yang diterima, heal/shield hero, stun) dan menurunkan perkiraan sisa umur dan laju rencana patah. Self-check = replan ketika status boss sendiri berubah (turun di bawah 50 %% HP / fase 2). Panduan = model keputusan (decision model) yang menjawab tiga pertanyaan atomik dalam satu request: goal (choice di antara goal yang sudah punya rencana terverifikasi), defend (ya/tidak, menentukan sikap) dan danger (ya/tidak, penilaian diri); jika probabilitas pilihan di bawah %.2f, pilihan planner dipakai. Heuristik = pengganti offline deterministik (bukan model: gain per giliran x peluang rencana selesai); Gemini = %s (Gemini Decisions API, tier gratis, default), Jev = TypeSafe %s (berbayar). Panduan hanya dikonsultasikan saat replan dengan >= 2 goal yang punya rencana. Monitor = setiap giliran saat rencana berjalan, model ditanya apakah rencana sebaiknya ditinggalkan (rethink, ya/tidak) dan apakah boss dalam bahaya; rethink >= %.2f memicu replan.\n" % [
+		LlmGuide.new().min_confidence, LlmGuide.DEFAULT_MODELS[LlmGuide.Backend.GEMINI], LlmGuide.DEFAULT_MODELS[LlmGuide.Backend.JEV], LlmGuide.new().rethink_threshold])
+	var configs := [
+		{"label": "planner (default)", "make": func(): return _guided_brain(LlmGuide.Backend.OFF, false)},
+		{"label": "planner + self-check", "make": func(): return _guided_brain(LlmGuide.Backend.OFF, true)},
+		{"label": "planner + self-check + panduan heuristik", "make": func(): return _guided_brain(LlmGuide.Backend.HEURISTIC, true)},
+		{"label": "planner + self-check + panduan heuristik + monitor", "make": func(): return _guided_brain(LlmGuide.Backend.HEURISTIC, true, true)},
+	]
+	out.append("| Otak | Game | Win rate boss | Seri | Giliran | Sisa HP boss | Rencana/game | Replan basi/game | Self-check/game | Konsultasi/game | Monitor/game (rethink) | Override | Ragu (planner) | Gagal | Latensi panduan (ms) | Goal dipilih |")
+	out.append("|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|")
+	var rows: Array = []
+	for c in configs:
+		rows.append([c["label"], _series(c["make"])])
+	var notes: Array[String] = []
+	var llm_games := int(OS.get_environment("EXP_LLM_GAMES")) if OS.get_environment("EXP_LLM_GAMES") != "" else 8
+	for backend in [LlmGuide.Backend.GEMINI, LlmGuide.Backend.JEV]:
+		var label := LlmGuide.BACKEND_NAMES[backend]
+		if OS.get_environment("EXP_LLM") != "1":
+			notes.append("_Baris %s tidak dijalankan (aktifkan dengan EXP_LLM=1; memanggil API %s)._" % [label, "tier gratis Gemini" if backend == LlmGuide.Backend.GEMINI else "berbayar TypeSafe"])
+		elif OS.get_environment(LlmGuide.KEY_ENV[backend]) == "":
+			notes.append("_Baris %s dilewati: %s tidak ada._" % [label, LlmGuide.KEY_ENV[backend]])
+		else:
+			var make := func(): return _guided_brain(backend, true, true)
+			rows.append(["planner + self-check + panduan %s + monitor" % label, await _series_async(make, llm_games)])
+	if OS.get_environment("EXP_LLM") == "1":
+		notes.append("_Transkrip konsultasi: %s._" % ProjectSettings.globalize_path(LlmGuide.DEFAULT_LOG_PATH))
+	for row in rows:
+		var st: Dictionary = row[1]
+		out.append("| %s | %d | %.0f %% | %d | %.1f | %.1f | %.2f | %.2f | %.2f | %.2f | %.2f (%.2f) | %.0f %% | %.0f %% | %d | %.0f | %s |" % [row[0], st["games"], st["win_rate"], st["draws"],
+			st["turns"], st["boss_hp"], st["plans"], st["replans"], st["self_checks"], st["consults"], st["monitors"], st["rethinks"], st["overrides"], st["deferrals"],
+			st["guide_failures"], st["guide_ms"], _goal_mix(st["goal_kinds"])])
+	out.append("\n" + "\n".join(notes) + "\n")
